@@ -1,0 +1,4 @@
+interface:
+  display_name: "LLM Inference Performance"
+  short_description: "Run and analyze layered vLLM performance experiments"
+  default_prompt: "Use $llm-inference-performance to plan, run, validate, and analyze a vLLM performance experiment."

@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "testagent"
+version = "0.1.0"
+description = "Guarded local agent for layered vLLM performance experiments"
+requires-python = ">=3.10"
+dependencies = [
+  "pydantic>=2.13,<3",
+  "openai>=2.44,<3",
+  "prompt-toolkit>=3.0,<4",
+]
+
+[project.scripts]
+testagent = "testagent.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["testagent*"]
+
+[tool.setuptools.package-data]
+testagent = [
+  "skills/*/SKILL.md",
+  "skills/*/agents/*",
+  "skills/*/references/*",
+  "skills/*/scripts/*.py",
+]
