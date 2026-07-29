@@ -114,10 +114,15 @@ class AnalysisConfig(BaseModel):
     trend_context: int | None = None
     trend_decode: int | None = None
     context_trend_bs: int | None = None
-    peak_tflops: float = 312.0
-    memory_bandwidth_tb_s: float = 2.0
+    peak_tflops: float | None = None
+    memory_bandwidth_tb_s: float | None = None
     dtype_bytes: int = 2
     close_threshold_pct: float = 10.0
+    roofline_hardware_name: str = "未记录"
+    roofline_precision: str = "BF16/FP16 dense Tensor Core"
+    roofline_parameter_source: str = "not_configured"
+    roofline_spec_reference: str = ""
+    roofline_auto_detected: bool = False
 
     @model_validator(mode="after")
     def validate_analysis(self) -> "AnalysisConfig":
@@ -125,7 +130,18 @@ class AnalysisConfig(BaseModel):
             value = getattr(self, name)
             if value is not None and value <= 0:
                 raise ValueError(f"{name} must be positive when provided")
-        if self.peak_tflops <= 0 or self.memory_bandwidth_tb_s <= 0:
+        if (self.peak_tflops is None) != (self.memory_bandwidth_tb_s is None):
+            raise ValueError(
+                "peak_tflops and memory_bandwidth_tb_s must be provided together"
+            )
+        if (
+            self.peak_tflops is not None
+            and (
+                self.peak_tflops <= 0
+                or self.memory_bandwidth_tb_s is None
+                or self.memory_bandwidth_tb_s <= 0
+            )
+        ):
             raise ValueError("hardware roofline parameters must be positive")
         if self.dtype_bytes <= 0:
             raise ValueError("dtype_bytes must be positive")
@@ -213,6 +229,17 @@ class ExperimentPlan(BaseModel):
             raise ValueError(
                 "current profiler drivers require at least one GPU per batch-size shard"
             )
+        if (
+            {"benchmark", "moe-benchmark"}.intersection(self.stages)
+            and (
+                self.analysis.peak_tflops is None
+                or self.analysis.memory_bandwidth_tb_s is None
+            )
+        ):
+            raise ValueError(
+                "benchmark plans require Roofline parameters resolved from the "
+                "GPU hardware database or explicitly confirmed by the user"
+            )
         return self
 
     def scenario_estimate(self) -> dict[str, int]:
@@ -267,8 +294,8 @@ class ChatDecision(BaseModel):
         "launch_analysis_ui",
         "tool_call",
     ]
-    thought: str = ""
     message: str
+    thought: str = ""
     tool_name: str | None = None
     arguments: dict[str, object] = Field(default_factory=dict)
     objective: str | None = None
@@ -287,6 +314,7 @@ class ChatDecision(BaseModel):
     context_trend_bs: int | None = None
     peak_tflops: float | None = None
     memory_bandwidth_tb_s: float | None = None
+    roofline_spec_reference: str | None = None
     dtype_bytes: int | None = None
     close_threshold_pct: float | None = None
     rationale: str = ""

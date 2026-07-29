@@ -21,6 +21,8 @@ include = ["testagent*"]
 
 [tool.setuptools.package-data]
 testagent = [
+  "data/*.json",
+  "data/*.md",
   "skills/*/SKILL.md",
   "skills/*/agents/*",
   "skills/*/references/*",

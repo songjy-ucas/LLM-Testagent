@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Interactive NSYS module profiler for prefill/decode Attention and MLP."""
+"""Interactive NSYS module profiler for Attention, MLP and LM Head."""
 
 from __future__ import annotations
 
@@ -24,17 +24,31 @@ from profile_host_gpu import (
 
 
 WORKLOAD = Path(__file__).resolve().with_name("module_profile_workload.py")
-MODULE_TYPES = ("attention", "mlp", "router", "moe", "shared_mlp", "dispatch", "combine")
+MODULE_TYPES = (
+    "attention",
+    "mlp",
+    "lm_head",
+    "router",
+    "moe",
+    "shared_mlp",
+    "dispatch",
+    "combine",
+)
 SCENARIO_RE = re.compile(r"^profile_module_bs(?P<bs>\d+)_in(?P<input>\d+)_out(?P<output>\d+)_iter(?P<iter>\d+)$")
 MODULE_RE = re.compile(
-    r"^module_(?P<module>attention|mlp|router|moe|shared_mlp|dispatch|combine)_"
+    r"^module_(?P<module>attention|mlp|lm_head|router|moe|shared_mlp|dispatch|combine)_"
     r"(?P<phase>prefill|decode)_call(?P<call>\d+)_tokens(?P<tokens>\d+)"
 )
-PHASE_RE = re.compile(r"^module_phase_(?P<phase>prefill|decode)_call(?P<call>\d+)_tokens(?P<tokens>\d+)$")
+PHASE_RE = re.compile(
+    r"^module_phase_(?P<phase>prefill|decode)_call(?P<call>\d+)_"
+    r"tokens(?P<tokens>\d+)(?:_lm_head)?$"
+)
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="交互选择模型并测量 Prefill/Decode 的 Attention/MLP 模块开销")
+    parser = argparse.ArgumentParser(
+        description="交互选择模型并测量 Prefill/Decode 的 Attention/MLP/LM Head 模块开销"
+    )
     parser.add_argument("--model-root", type=Path, default=DEFAULT_MODEL_ROOT)
     parser.add_argument(
         "--model-dir", type=Path,
@@ -162,6 +176,21 @@ def estimates(config: dict[str, Any], bs: int, input_len: int, output_len: int) 
             attn_activations += 2 * bs * kv_dim * input_len * dtype_bytes * layers
         result[(phase, "attention")] = (float(attn_flops), float(attn_weights + attn_activations))
         result[(phase, "mlp")] = (float(mlp_flops), float(mlp_weights + mlp_activations))
+        logits_tokens = bs if phase == "prefill" else bs * decode_steps
+        logits_calls = 1 if phase == "prefill" else decode_steps
+        vocab_size = int(config.get("vocab_size") or 0)
+        if vocab_size > 0:
+            lm_head_flops = 2 * logits_tokens * hidden * vocab_size
+            lm_head_weights = (
+                logits_calls * hidden * vocab_size * dtype_bytes
+            )
+            lm_head_activations = (
+                logits_tokens * (hidden + vocab_size) * dtype_bytes
+            )
+            result[(phase, "lm_head")] = (
+                float(lm_head_flops),
+                float(lm_head_weights + lm_head_activations),
+            )
 
         num_experts = int(config.get("num_experts") or 0)
         experts_per_token = int(config.get("num_experts_per_tok") or 0)
@@ -198,8 +227,9 @@ def expected_modules_for_config(config: dict[str, Any]) -> tuple[str, ...]:
         modules = ["attention", "router", "moe"]
         if int(config.get("shared_expert_intermediate_size") or 0) > 0:
             modules.append("shared_mlp")
+        modules.append("lm_head")
         return tuple(modules)
-    return ("attention", "mlp")
+    return ("attention", "mlp", "lm_head")
 
 
 def parse_report(sqlite_path: Path, config: dict[str, Any], model: str, gpu: int) -> list[dict[str, Any]]:
@@ -219,7 +249,15 @@ def parse_report(sqlite_path: Path, config: dict[str, Any], model: str, gpu: int
                 and (m := PHASE_RE.match(n)) and m.group("phase") == phase
             )
             interval_index[(scenario_index, phase, "phase")] = ([x[0] for x in selected_phase], selected_phase)
-            call_counts[(scenario_index, phase, "phase")] = len(selected_phase)
+            call_counts[(scenario_index, phase, "phase")] = sum(
+                1
+                for n, s, e in instrumented
+                if s >= scenario_start
+                and e <= scenario_end
+                and not n.endswith("_lm_head")
+                and (m := PHASE_RE.match(n))
+                and m.group("phase") == phase
+            )
             for module in MODULE_TYPES:
                 selected = sorted(
                     (s, e) for n, s, e in instrumented
@@ -338,7 +376,15 @@ def worker(args: argparse.Namespace, nsys: str, model: Path, result_dir: Path,
     prefix = result_dir / "nsys" / f"bs{bs}"
     report, sqlite_path = prefix.with_suffix(".nsys-rep"), prefix.with_suffix(".sqlite")
     env = os.environ.copy()
-    env.update({"CUDA_VISIBLE_DEVICES": str(gpu), "VLLM_ENABLE_V1_MULTIPROCESSING": "0", "PYTHONUNBUFFERED": "1"})
+    env.update({
+        "CUDA_VISIBLE_DEVICES": str(gpu),
+        "VLLM_ENABLE_V1_MULTIPROCESSING": "0",
+        "VLLM_USE_FLASHINFER_SAMPLER": "0",
+        "PYTHONUNBUFFERED": "1",
+        "PATH": str(Path(sys.prefix) / "bin")
+        + os.pathsep
+        + env.get("PATH", ""),
+    })
     if not (args.continue_existing and report.exists()):
         command = [nsys, "profile", "--trace-fork-before-exec=true", "-w", "true",
                    "-t", "cuda,nvtx,osrt,cudnn,cublas", "--cuda-graph-trace=node",

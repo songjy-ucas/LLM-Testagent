@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""交互分析已有的单模型 NSYS Attention/MLP 模块测试结果。"""
+"""交互分析已有的单模型 NSYS Attention/MLP/LM Head 模块结果。"""
 
 from __future__ import annotations
 
@@ -23,7 +23,16 @@ SCENARIO_RE = re.compile(
 )
 PHASE_RE = re.compile(r"^module_phase_(?P<phase>prefill|decode)_call")
 PHASES = ("prefill", "decode")
-MODULES = ("attention", "mlp", "router", "moe", "shared_mlp", "dispatch", "combine")
+MODULES = (
+    "attention",
+    "mlp",
+    "lm_head",
+    "router",
+    "moe",
+    "shared_mlp",
+    "dispatch",
+    "combine",
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -1017,6 +1026,7 @@ def module_series(rows: list[dict[str, Any]], phase: str) -> list[tuple[str, str
     colors = {
         "attention": "#1565c0",
         "mlp": "#d84315",
+        "lm_head": "#ad1457",
         "router": "#00897b",
         "moe": "#6a1b9a",
         "shared_mlp": "#2e7d32",
@@ -1139,7 +1149,8 @@ def write_report(  # type: ignore[no-redef]
         "",
         f"- 输入数据：`{result_dir / 'module_summary.csv'}`。",
         f"- 识别到的模块：`{', '.join(modules)}`。",
-        "- dense 模型通常包含 `attention/mlp`；MoE 模型包含 `attention/router/moe`，若可见还会包含 `shared_mlp`。",
+        "- dense 模型通常包含 `attention/mlp/lm_head`；MoE 模型包含 "
+        "`attention/router/moe/lm_head`，若可见还会包含 `shared_mlp`。",
         "- `router` 与 `moe` 来自 Python/NVTX 边界；`dispatch/combine` 通常隐藏在 fused MoE kernel 内，需结合 NCU kernel 明细解释。",
         f"- 趋势切片：context={context}, decode={decode}。",
         *( [f"- 自动切片调整：{selection_note}"] if selection_note else [] ),
@@ -1175,6 +1186,8 @@ def write_report(  # type: ignore[no-redef]
         "## 使用限制",
         "",
         "- 本报告使用 NSYS correlationId 将 CUDA activity 归属到 NVTX module 范围。",
+        "- `lm_head` 范围包围 `compute_logits()`，包括词表投影以及该调用内的 "
+        "logits gather/裁剪；sampling 位于其后，不计入 `lm_head`。",
         "- MoE `moe` 表示 fused experts 整体，不等价于已拆开的 dispatch/expert/combine。",
         "- dispatch/combine 的结论必须来自 `ncu_strict_phase_kernels.csv` 中的 kernel 角色启发式或人工核名复核。",
         "- eager module attribution 不能直接替代 CUDA Graph 端到端 benchmark。",

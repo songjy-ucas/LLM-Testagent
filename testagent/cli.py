@@ -13,6 +13,8 @@ from pathlib import Path
 from .api import DEFAULT_OPENAI_MODEL, api_error_hint, interactive_api_settings
 from .chat import ConversationAgent
 from .executor import AgentExecutor
+from .environment import discover_gpus
+from .hardware import resolve_roofline_hardware
 from .models import (
     AnalysisConfig,
     ControlConfig,
@@ -122,8 +124,20 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--trend-context", type=int)
     plan.add_argument("--trend-decode", type=int)
     plan.add_argument("--context-trend-bs", type=int)
-    plan.add_argument("--peak-tflops", type=float, default=312.0)
-    plan.add_argument("--memory-bandwidth-tb-s", type=float, default=2.0)
+    plan.add_argument(
+        "--peak-tflops",
+        type=float,
+        help="覆盖自动识别值：当前精度的 dense 计算峰值（TFLOP/s）",
+    )
+    plan.add_argument(
+        "--memory-bandwidth-tb-s",
+        type=float,
+        help="覆盖自动识别值：显存理论带宽（TB/s）",
+    )
+    plan.add_argument(
+        "--roofline-spec-reference",
+        help="手工覆盖 Roofline 参数时使用的厂商规格 URL",
+    )
     plan.add_argument("--dtype-bytes", type=int, default=2)
     plan.add_argument("--close-threshold-pct", type=float, default=10.0)
     plan.add_argument("--no-smoke", action="store_true")
@@ -255,6 +269,33 @@ def command_plan(args: argparse.Namespace) -> int:
         rationale = decision.rationale
         risks = decision.risks
 
+    if {"benchmark", "moe-benchmark"}.intersection(decision_stages):
+        discovered_gpus, gpu_warnings = discover_gpus()
+        if gpu_warnings and not discovered_gpus:
+            raise ValueError("；".join(gpu_warnings))
+        hardware = resolve_roofline_hardware(
+            discovered_gpus,
+            args.gpus,
+            peak_tflops=args.peak_tflops,
+            memory_bandwidth_tb_s=args.memory_bandwidth_tb_s,
+            dtype=args.dtype,
+            spec_reference=args.roofline_spec_reference,
+        )
+        roofline_fields = {
+            "peak_tflops": hardware.peak_tflops,
+            "memory_bandwidth_tb_s": hardware.memory_bandwidth_tb_s,
+            "roofline_hardware_name": hardware.hardware_name,
+            "roofline_precision": hardware.precision,
+            "roofline_parameter_source": hardware.parameter_source,
+            "roofline_spec_reference": hardware.spec_reference,
+            "roofline_auto_detected": hardware.auto_detected,
+        }
+    else:
+        roofline_fields = {
+            "roofline_hardware_name": "本计划不运行模型级 Roofline 分析",
+            "roofline_parameter_source": "not_applicable",
+        }
+
     plan = ExperimentPlan(
         run_id=run_id,
         objective=args.objective,
@@ -288,10 +329,9 @@ def command_plan(args: argparse.Namespace) -> int:
             trend_context=args.trend_context or args.input_lens[0],
             trend_decode=args.trend_decode or args.output_lens[0],
             context_trend_bs=args.context_trend_bs or args.batch_sizes[0],
-            peak_tflops=args.peak_tflops,
-            memory_bandwidth_tb_s=args.memory_bandwidth_tb_s,
             dtype_bytes=args.dtype_bytes,
             close_threshold_pct=args.close_threshold_pct,
+            **roofline_fields,
         ),
         policy=ExecutionPolicy(
             run_smoke=not args.no_smoke,

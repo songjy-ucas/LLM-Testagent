@@ -19,6 +19,12 @@ import traceback
 from pathlib import Path
 from typing import Any
 
+from logical_operator_ranges import (
+    LOGICAL_OPERATORS,
+    install_logical_operator_ranges,
+    reset_phase,
+    set_phase,
+)
 
 TARGET_ACTIVE = False
 TARGET_ARMED = False
@@ -28,6 +34,7 @@ STATE: dict[str, Any] = {
     "target_forwards": [],
     "module_range_count": 0,
     "armed_forward_diagnostics": [],
+    "pending_lm_head_target": False,
 }
 
 
@@ -38,11 +45,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--context-len", type=int, default=512)
     parser.add_argument("--prior-decode-tokens", type=int, default=1)
     parser.add_argument("--phase", choices=("prefill", "decode"), default="decode")
-    parser.add_argument(
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument(
         "--module",
         choices=("attention", "mlp", "router", "moe", "shared_mlp"),
-        required=True,
     )
+    target.add_argument("--logical-operator", choices=LOGICAL_OPERATORS)
     parser.add_argument("--layer-index", type=int, default=0)
     parser.add_argument("--max-model-len", type=int, default=4096)
     parser.add_argument("--max-num-batched-tokens", type=int, default=16384)
@@ -281,36 +289,53 @@ def install_instrumentation(
     selected: str,
     layer_index: int,
     model_type: str,
+    logical_operator: str | None = None,
 ) -> list[str]:
     import torch
 
     if model_type == "qwen2_moe":
         from vllm.model_executor.models.qwen2_moe import (
+            Qwen2MoeForCausalLM,
             Qwen2MoeAttention,
             Qwen2MoeModel,
             Qwen2MoeSparseMoeBlock,
         )
         model_cls = Qwen2MoeModel
+        causal_cls = Qwen2MoeForCausalLM
         module_cls = Qwen2MoeAttention if selected == "attention" else Qwen2MoeSparseMoeBlock
     elif model_type == "qwen2":
-        from vllm.model_executor.models.qwen2 import Qwen2Attention, Qwen2MLP, Qwen2Model
-        if selected not in {"attention", "mlp"}:
+        from vllm.model_executor.models.qwen2 import (
+            Qwen2Attention,
+            Qwen2ForCausalLM,
+            Qwen2MLP,
+            Qwen2Model,
+        )
+        if logical_operator is None and selected not in {"attention", "mlp"}:
             raise RuntimeError(f"Module {selected} is only supported for MoE models")
         model_cls = Qwen2Model
+        causal_cls = Qwen2ForCausalLM
         module_cls = Qwen2Attention if selected == "attention" else Qwen2MLP
     else:
-        from vllm.model_executor.models.llama import LlamaAttention, LlamaMLP, LlamaModel
-        if selected not in {"attention", "mlp"}:
+        from vllm.model_executor.models.llama import (
+            LlamaAttention,
+            LlamaForCausalLM,
+            LlamaMLP,
+            LlamaModel,
+        )
+        if logical_operator is None and selected not in {"attention", "mlp"}:
             raise RuntimeError(f"Module {selected} is only supported for MoE models")
         model_cls = LlamaModel
+        causal_cls = LlamaForCausalLM
         module_cls = LlamaAttention if selected == "attention" else LlamaMLP
 
     original_model = model_cls.forward
+    lm_head_target = logical_operator == "lm_head"
 
     @functools.wraps(original_model)
     def model_forward(self, *args, **kwargs):
         global TARGET_ACTIVE
         target = False
+        phase_token = None
         if TARGET_ARMED:
             snapshot = inspect_forward(args, kwargs)
             STATE["armed_forward_diagnostics"].append(summarize_snapshot(snapshot))
@@ -321,26 +346,86 @@ def install_instrumentation(
             if target:
                 if phase == "decode" and STATE["target_seen"]:
                     raise RuntimeError("More than one strict target forward was observed")
-                if phase == "decode":
+                if phase == "decode" and not lm_head_target:
                     torch.cuda.synchronize()
                     profiler(True)
-                TARGET_ACTIVE = True
                 STATE["target_seen"] += 1
                 STATE["target_forward"] = snapshot
                 STATE["target_forwards"].append(snapshot)
-                torch.cuda.nvtx.range_push(f"ncu_strict_target_{phase}")
+                if lm_head_target:
+                    STATE["pending_lm_head_target"] = True
+                else:
+                    TARGET_ACTIVE = True
+                    phase_token = set_phase(phase)
+                    torch.cuda.nvtx.range_push(
+                        f"ncu_strict_target_{phase}"
+                    )
         try:
             return original_model(self, *args, **kwargs)
         finally:
-            if target:
+            if target and not lm_head_target:
                 torch.cuda.nvtx.range_pop()
                 TARGET_ACTIVE = False
+                if phase_token is not None:
+                    reset_phase(phase_token)
                 if phase == "decode":
                     torch.cuda.synchronize()
                     profiler(False)
 
     model_cls.forward = model_forward
     patched = [f"{model_cls.__name__}:strict_metadata_validated_target"]
+
+    if logical_operator is not None:
+        def logical_range_seen(operator: str, actual_layer: int) -> None:
+            if operator == logical_operator and actual_layer == layer_index:
+                STATE["module_range_count"] += 1
+
+        patched.extend(install_logical_operator_ranges(
+            range_prefix="ncu_logical",
+            selected_operator=logical_operator,
+            selected_layer=layer_index,
+            active_predicate=lambda: TARGET_ACTIVE,
+            range_callback=logical_range_seen,
+        ))
+        patched.append(
+            f"logical_operator:{phase}:{logical_operator}:layer{layer_index}"
+        )
+        if lm_head_target:
+            original_compute_logits = causal_cls.compute_logits
+
+            @functools.wraps(original_compute_logits)
+            def compute_logits(self, *args, **kwargs):
+                global TARGET_ACTIVE
+                if not STATE["pending_lm_head_target"]:
+                    return original_compute_logits(self, *args, **kwargs)
+                phase_token = None
+                profiler_started = False
+                try:
+                    if phase == "decode":
+                        torch.cuda.synchronize()
+                        profiler(True)
+                        profiler_started = True
+                    TARGET_ACTIVE = True
+                    phase_token = set_phase(phase)
+                    torch.cuda.nvtx.range_push(
+                        f"ncu_strict_target_{phase}"
+                    )
+                    return original_compute_logits(self, *args, **kwargs)
+                finally:
+                    torch.cuda.nvtx.range_pop()
+                    TARGET_ACTIVE = False
+                    STATE["pending_lm_head_target"] = False
+                    if phase_token is not None:
+                        reset_phase(phase_token)
+                    if profiler_started:
+                        torch.cuda.synchronize()
+                        profiler(False)
+
+            causal_cls.compute_logits = compute_logits
+            patched.append(
+                f"{causal_cls.__name__}:strict_{phase}_lm_head"
+            )
+        return patched
 
     cls = module_cls
     original_init = cls.__init__
@@ -480,7 +565,11 @@ def main() -> int:
 
     result: dict[str, Any] = {
         "status": "running",
-        "design": "strict_phase_modules_v1",
+        "design": (
+            "strict_phase_logical_operator_v1"
+            if args.logical_operator
+            else "strict_phase_modules_v1"
+        ),
         "model": str(args.model.resolve()),
         "phase": args.phase,
         "phase_scope": (
@@ -497,6 +586,7 @@ def main() -> int:
             args.prior_decode_tokens + 1 if args.phase == "decode" else 1
         ),
         "module": args.module,
+        "logical_operator": args.logical_operator,
         "layer_index": args.layer_index,
         "max_num_batched_tokens": args.max_num_batched_tokens,
         "enable_prefix_caching": True,
@@ -508,9 +598,10 @@ def main() -> int:
             args.batch_size,
             target_sequence_length,
             args.phase,
-            args.module,
+            args.logical_operator or args.module,
             args.layer_index,
             model_type,
+            args.logical_operator,
         )
         import torch
         from transformers import AutoTokenizer
@@ -567,10 +658,16 @@ def main() -> int:
                     "Strict prefill validation failed: "
                     + "; ".join(validation["failures"])
                 )
-            if STATE["module_range_count"] != validation["forward_count"]:
+            # vLLM may split a large cold prefill into multiple scheduler
+            # forwards even when every request fits in one prompt chunk.  Each
+            # forward has its own compute_logits()/LM Head invocation, so all
+            # selected operators, including LM Head, must produce one range per
+            # validated forward.
+            expected_module_ranges = validation["forward_count"]
+            if STATE["module_range_count"] != expected_module_ranges:
                 raise RuntimeError(
                     "Selected module range count does not equal prefill forward count: "
-                    f"{STATE['module_range_count']} != {validation['forward_count']}"
+                    f"{STATE['module_range_count']} != {expected_module_ranges}"
                 )
             result.update({
                 "status": "completed",

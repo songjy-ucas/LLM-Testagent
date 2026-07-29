@@ -1,0 +1,120 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-07-28",
+  "description": "TestAgent Roofline GPU hardware database. Compute peaks are dense (non-sparse) BF16/FP16 Tensor Core values; memory bandwidth uses decimal TB/s.",
+  "profiles": [
+    {
+      "id": "nvidia-a800-sxm4-80gb",
+      "vendor": "NVIDIA",
+      "canonical_name": "NVIDIA A800-SXM4-80GB",
+      "architecture": "Ampere GA100",
+      "match": {
+        "nvidia_smi_name_patterns": [
+          "^NVIDIA A800-SXM4-80GB$",
+          "^A800$"
+        ],
+        "memory_total_mib_min": 78000,
+        "memory_total_mib_max": 83000
+      },
+      "roofline": {
+        "precision": "BF16/FP16 dense Tensor Core",
+        "peak_tflops": 312.0,
+        "memory_bandwidth_tb_s": 2.03904
+      },
+      "verification": {
+        "method": "official_architecture_formula_and_local_device_attributes",
+        "formula": {
+          "peak_tflops": "108 SM * 4 Tensor Cores/SM * 256 FMA/Tensor Core/cycle * 2 FLOP/FMA * 1.410 GHz",
+          "memory_bandwidth_tb_s": "1.593 GHz * 2 data transfers/cycle * 5120 bit / 8"
+        },
+        "local_device_attributes": {
+          "pci_device_id": "0x20F3",
+          "compute_capability": "8.0",
+          "multiprocessor_count": 108,
+          "graphics_clock_mhz": 1410,
+          "memory_clock_mhz": 1593,
+          "memory_bus_width_bits": 5120
+        }
+      },
+      "sources": [
+        {
+          "title": "NVIDIA supported chips: A800-SXM4-80GB device ID 20F3",
+          "url": "https://download.nvidia.com/XFree86/Linux-x86_64/595.45.04/README/supportedchips.html",
+          "supports": ["canonical_name", "pci_device_id"]
+        },
+        {
+          "title": "NVIDIA Ampere Architecture In-Depth",
+          "url": "https://developer.nvidia.com/blog/nvidia-ampere-architecture-in-depth/",
+          "supports": ["architecture", "dense_bf16_fp16_operations_per_sm_per_cycle"]
+        },
+        {
+          "title": "CUDA device attributes queried on this TestAgent host",
+          "url": "",
+          "supports": ["multiprocessor_count", "clocks", "memory_bus_width"]
+        }
+      ],
+      "notes": "The exact A800 SXM4 80GB peak and bandwidth are derived from this host's CUDA attributes and NVIDIA's official Ampere execution-rate documentation; they are not copied from a public A800 product specification table."
+    },
+    {
+      "id": "nvidia-a100-sxm4-80gb",
+      "vendor": "NVIDIA",
+      "canonical_name": "NVIDIA A100-SXM4-80GB",
+      "architecture": "Ampere GA100",
+      "match": {
+        "nvidia_smi_name_patterns": [
+          "^NVIDIA A100-SXM[0-9]*-80GB$",
+          "^NVIDIA A100 80GB SXM$"
+        ],
+        "memory_total_mib_min": 78000,
+        "memory_total_mib_max": 83000
+      },
+      "roofline": {
+        "precision": "BF16/FP16 dense Tensor Core",
+        "peak_tflops": 312.0,
+        "memory_bandwidth_tb_s": 2.039
+      },
+      "verification": {
+        "method": "official_product_specification"
+      },
+      "sources": [
+        {
+          "title": "NVIDIA A100 product specifications",
+          "url": "https://www.nvidia.com/en-us/data-center/a100/",
+          "supports": ["canonical_name", "peak_tflops", "memory_bandwidth_tb_s"]
+        }
+      ],
+      "notes": "NVIDIA lists 624 TFLOP/s with structured sparsity; TestAgent records the 312 TFLOP/s dense value."
+    },
+    {
+      "id": "nvidia-a100-pcie-80gb",
+      "vendor": "NVIDIA",
+      "canonical_name": "NVIDIA A100 80GB PCIe",
+      "architecture": "Ampere GA100",
+      "match": {
+        "nvidia_smi_name_patterns": [
+          "^NVIDIA A100-PCIE-80GB$",
+          "^NVIDIA A100 80GB PCIe$",
+          "^NVIDIA A100-80GB$"
+        ],
+        "memory_total_mib_min": 78000,
+        "memory_total_mib_max": 83000
+      },
+      "roofline": {
+        "precision": "BF16/FP16 dense Tensor Core",
+        "peak_tflops": 312.0,
+        "memory_bandwidth_tb_s": 1.935
+      },
+      "verification": {
+        "method": "official_product_specification"
+      },
+      "sources": [
+        {
+          "title": "NVIDIA A100 product specifications",
+          "url": "https://www.nvidia.com/en-us/data-center/a100/",
+          "supports": ["canonical_name", "peak_tflops", "memory_bandwidth_tb_s"]
+        }
+      ],
+      "notes": "NVIDIA lists 624 TFLOP/s with structured sparsity; TestAgent records the 312 TFLOP/s dense value."
+    }
+  ]
+}

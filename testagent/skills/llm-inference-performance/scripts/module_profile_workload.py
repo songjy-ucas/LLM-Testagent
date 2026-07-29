@@ -16,6 +16,9 @@ from pathlib import Path
 CURRENT_CALL: contextvars.ContextVar[tuple[str, int, int] | None] = contextvars.ContextVar(
     "module_profile_call", default=None
 )
+PENDING_LOGITS_CALL: contextvars.ContextVar[
+    tuple[str, int, int] | None
+] = contextvars.ContextVar("module_profile_pending_logits_call", default=None)
 CALL_INDEX = 0
 
 
@@ -113,12 +116,62 @@ def patch_qwen2_moe_block() -> list[str]:
     return ["vllm.model_executor.models.qwen2_moe.Qwen2MoeSparseMoeBlock:router+moe"]
 
 
+def patch_lm_head_module() -> list[str]:
+    """Attribute compute_logits/lm_head after the decoder model forward."""
+
+    import torch
+
+    candidates = (
+        ("vllm.model_executor.models.llama", "LlamaForCausalLM"),
+        ("vllm.model_executor.models.qwen2", "Qwen2ForCausalLM"),
+        ("vllm.model_executor.models.qwen2_moe", "Qwen2MoeForCausalLM"),
+    )
+    patched: list[str] = []
+    for module_name, class_name in candidates:
+        try:
+            module = __import__(module_name, fromlist=[class_name])
+            cls = getattr(module, class_name)
+        except (ImportError, AttributeError):
+            continue
+        if getattr(cls, "_module_profile_lm_head_patched", False):
+            continue
+        original = cls.compute_logits
+
+        @functools.wraps(original)
+        def compute_logits(self, *args, __original=original, **kwargs):
+            state = PENDING_LOGITS_CALL.get()
+            if state is None:
+                return __original(self, *args, **kwargs)
+            phase, call, tokens = state
+            call_token = CURRENT_CALL.set(state)
+            phase_name = (
+                f"module_phase_{phase}_call{call}_tokens{tokens}_lm_head"
+            )
+            torch.cuda.nvtx.range_push(phase_name)
+            torch.cuda.nvtx.range_push(
+                current_module_label("lm_head", "compute_logits")
+            )
+            try:
+                return __original(self, *args, **kwargs)
+            finally:
+                torch.cuda.nvtx.range_pop()
+                torch.cuda.nvtx.range_pop()
+                CURRENT_CALL.reset(call_token)
+                PENDING_LOGITS_CALL.set(None)
+
+        cls.compute_logits = compute_logits
+        cls._module_profile_lm_head_patched = True
+        patched.append(f"{module_name}.{class_name}:lm_head")
+    return patched
+
+
 def install_instrumentation(batch_size: int) -> list[str]:
     """Patch supported vLLM model classes before LLM construction."""
     import torch
 
     patched: list[str] = []
     patched.extend(patch_qwen2_moe_block())
+    patched.extend(patch_lm_head_module())
     candidates = [
         ("vllm.model_executor.models.llama", "LlamaModel", "phase"),
         ("vllm.model_executor.models.llama", "LlamaAttention", "attention"),
@@ -162,6 +215,7 @@ def install_instrumentation(batch_size: int) -> list[str]:
                 phase = "decode" if tokens <= batch_size else "prefill"
                 call = CALL_INDEX
                 CALL_INDEX += 1
+                PENDING_LOGITS_CALL.set((phase, call, tokens))
                 token = CURRENT_CALL.set((phase, call, tokens))
                 torch.cuda.nvtx.range_push(f"module_phase_{phase}_call{call}_tokens{tokens}")
                 try:

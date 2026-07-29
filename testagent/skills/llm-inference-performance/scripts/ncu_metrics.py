@@ -9,6 +9,7 @@ guarantee that the captured forward used the requested active batch size.
 from __future__ import annotations
 
 import csv
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -16,6 +17,12 @@ from typing import Any
 
 
 NCU = Path(os.environ.get("NCU_BIN", "/usr/local/cuda-12.4/bin/ncu"))
+SECTIONS = (
+    "SpeedOfLight",
+    "MemoryWorkloadAnalysis",
+    "ComputeWorkloadAnalysis",
+    "Occupancy",
+)
 METRICS = (
     "gpu__time_duration.sum,"
     "dram__bytes_read.sum,dram__bytes_write.sum,"
@@ -27,9 +34,132 @@ METRICS = (
 )
 
 
+def scheduler_execution_fields(
+    metadata: dict[str, Any],
+    *,
+    phase: str,
+    logical_batch_size: int,
+    context_len: int,
+) -> dict[str, Any]:
+    """Describe logical-batch execution across scheduler forwards.
+
+    List-valued fields are serialized as compact JSON so they remain
+    machine-readable when copied into CSV summaries.
+    """
+
+    prefill = metadata.get("prefill_validation") or {}
+    snapshots = metadata.get("target_forwards") or []
+    if not snapshots and metadata.get("target_forward"):
+        snapshots = [metadata["target_forward"]]
+
+    actual_batch_sizes = [
+        int(value)
+        for value in (
+            prefill.get("chunk_actual_batch_sizes")
+            if phase == "prefill"
+            else []
+        ) or []
+    ]
+    actual_tokens = [
+        int(value)
+        for value in (
+            prefill.get("chunk_actual_tokens")
+            if phase == "prefill"
+            else []
+        ) or []
+    ]
+    if not actual_batch_sizes:
+        actual_batch_sizes = [
+            int(snapshot["actual_batch_size"])
+            for snapshot in snapshots
+            if snapshot.get("actual_batch_size") is not None
+        ]
+    if not actual_tokens:
+        actual_tokens = [
+            int(snapshot["num_actual_tokens"])
+            for snapshot in snapshots
+            if snapshot.get("num_actual_tokens") is not None
+        ]
+
+    forward_count = int(
+        (
+            prefill.get("forward_count")
+            if phase == "prefill"
+            else None
+        )
+        or len(snapshots)
+        or len(actual_tokens)
+        or len(actual_batch_sizes)
+    )
+    scheduler_split = forward_count > 1
+    logical_token_count = (
+        logical_batch_size * context_len
+        if phase == "prefill"
+        else logical_batch_size
+    )
+    effective_token_budget = int(metadata.get("max_num_batched_tokens") or 0)
+    if (
+        scheduler_split
+        and phase == "prefill"
+        and effective_token_budget
+        and logical_token_count > effective_token_budget
+    ):
+        split_reason = "logical_prefill_tokens_exceed_max_num_batched_tokens"
+    elif scheduler_split:
+        split_reason = "scheduler_emitted_multiple_forwards"
+    else:
+        split_reason = "not_split"
+
+    return {
+        "execution_metadata_available": bool(metadata),
+        "logical_batch_size": logical_batch_size,
+        "logical_token_count": logical_token_count,
+        "effective_max_num_batched_tokens": effective_token_budget,
+        "profiled_forward_count": forward_count,
+        "scheduler_split": scheduler_split,
+        "scheduler_split_reason": split_reason,
+        "actual_batch_sizes_per_forward": json.dumps(
+            actual_batch_sizes, separators=(",", ":")
+        ),
+        "actual_tokens_per_forward": json.dumps(
+            actual_tokens, separators=(",", ":")
+        ),
+        "actual_batch_size_min_per_forward": (
+            min(actual_batch_sizes) if actual_batch_sizes else 0
+        ),
+        "actual_batch_size_max_per_forward": (
+            max(actual_batch_sizes) if actual_batch_sizes else 0
+        ),
+        "total_actual_tokens": (
+            int(prefill.get("total_actual_tokens"))
+            if phase == "prefill" and prefill.get("total_actual_tokens") is not None
+            else sum(actual_tokens)
+        ),
+        "metrics_aggregation_scope": (
+            "across_scheduler_forwards"
+            if scheduler_split
+            else "single_scheduler_forward"
+        ),
+    }
+
+
 def parse_number(value: str) -> float:
     text = value.strip().replace(",", "")
     return float(text) if text and text not in {"N/A", "n/a"} else 0.0
+
+
+def optional_number(value: str | None) -> float | None:
+    """Parse an NCU value without turning missing metrics into a real zero."""
+
+    if value is None:
+        return None
+    text = value.strip().replace(",", "")
+    if not text or text.lower() in {"n/a", "nan"}:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
 
 
 def classify_moe_kernel(name: str) -> str:
@@ -87,6 +217,7 @@ def aggregate(
         "duration_ns": 0.0,
         "dram_read_bytes": 0.0,
         "dram_write_bytes": 0.0,
+        "dram_total_bytes_measured": 0.0,
         "l2_bytes": 0.0,
         "tensor_instructions": 0.0,
     }
@@ -94,12 +225,32 @@ def aggregate(
     for item in kernels.values():
         metrics = item["metrics"]
         duration = parse_number(metrics.get("gpu__time_duration.sum", "0"))
+        dram_read = parse_number(metrics.get("dram__bytes_read.sum", "0"))
+        dram_write = parse_number(metrics.get("dram__bytes_write.sum", "0"))
+        dram_bandwidth = parse_number(
+            metrics.get("dram__bytes.sum.per_second", "0")
+        )
+        dram_total_measured = (
+            dram_read + dram_write
+            if dram_read or dram_write
+            else dram_bandwidth * duration / 1e9
+        )
         values = {
             "duration_ns": duration,
-            "dram_read_bytes": parse_number(metrics.get("dram__bytes_read.sum", "0")),
-            "dram_write_bytes": parse_number(metrics.get("dram__bytes_write.sum", "0")),
+            "dram_read_bytes": dram_read,
+            "dram_write_bytes": dram_write,
+            "dram_total_bytes_measured": dram_total_measured,
+            "dram_bandwidth_bytes_s": dram_bandwidth,
             "l2_bytes": parse_number(metrics.get("lts__t_bytes.sum", "0")),
-            "dram_pct": parse_number(metrics.get("dram__throughput.avg.pct_of_peak_sustained_elapsed", "0")),
+            "dram_pct": parse_number(
+                metrics.get(
+                    "dram__throughput.avg.pct_of_peak_sustained_elapsed",
+                    metrics.get(
+                        "gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed",
+                        "0",
+                    ),
+                )
+            ),
             "sm_pct": parse_number(metrics.get("sm__throughput.avg.pct_of_peak_sustained_elapsed", "0")),
             "tensor_pct": parse_number(metrics.get("sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed", "0")),
             "tensor_instructions": parse_number(metrics.get("smsp__inst_executed_pipe_tensor.sum", "0")),
@@ -124,7 +275,7 @@ def aggregate(
         })
 
     duration = totals["duration_ns"]
-    dram_total = totals["dram_read_bytes"] + totals["dram_write_bytes"]
+    dram_total = totals["dram_total_bytes_measured"]
     summary = {
         "model": model,
         "gpu": gpu,
@@ -158,6 +309,11 @@ def write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as stream:
-        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        fieldnames: list[str] = []
+        for row in rows:
+            for field in row:
+                if field not in fieldnames:
+                    fieldnames.append(field)
+        writer = csv.DictWriter(stream, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(rows)

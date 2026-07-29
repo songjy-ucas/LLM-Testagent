@@ -2,6 +2,28 @@
 
 Use NCU only for representative Prefill/Decode targets after a coarser benchmark or NSYS result identifies a question. Dense models profile Attention/MLP. Qwen2-MoE profiles Attention/router/fused-MoE targets and reports dispatch/combine evidence through kernel-role heuristics. NCU kernel replay is expensive and its duration is not normal serving latency.
 
+For a kernel selected from the whole-model NSYS inventory, use
+`ProfileSelectedKernel` / `profile_ncu_kernel.py` instead of expanding this
+module matrix. It filters the exact kernel inside a metadata-validated target
+phase and stores results under `<module-result>/kernel_ncu/`.
+
+For a cross-shape comparison of the same model call site, use
+`ProfileLogicalOperator` / `profile_ncu_logical_operator.py`. It filters a
+representative-layer logical NVTX range and intentionally does not fix a CUDA
+kernel name. This allows cuBLASLt/FlashAttention to select the appropriate
+implementation for each shape while preserving one operator identity.
+Its summary and automatic report distinguish logical batch size from actual
+scheduler forwards. For split Prefill they include per-forward batch/token
+lists, the effective `max_num_batched_tokens`, the split reason, and whether
+NCU metrics aggregate multiple forwards.
+
+Both scenario-based NCU tools support GPU-level parallelism. Pass multiple
+idle, same-model GPUs with `--gpus`. Scenarios are grouped by batch size; every
+GPU owns a serial queue and the queues run concurrently. This guarantees that
+two NCU processes never profile the same GPU at once. If there are more batch
+sizes than GPUs, multiple BS groups are queued on a GPU. The manifest records
+the exact scenario-to-GPU assignment.
+
 ## Collect and validate
 
 ```bash

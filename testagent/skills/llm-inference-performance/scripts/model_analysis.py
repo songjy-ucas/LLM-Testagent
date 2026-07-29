@@ -13,11 +13,18 @@ import html
 import json
 import math
 import re
+import sys
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Iterable
 
-from testagent_paths import DEFAULT_MODEL_ROOT, DEFAULT_RESULTS_ROOT
+from testagent_paths import DEFAULT_MODEL_ROOT, DEFAULT_RESULTS_ROOT, TEST_AGENT_ROOT
+
+if str(TEST_AGENT_ROOT) not in sys.path:
+    sys.path.insert(0, str(TEST_AGENT_ROOT))
+
+from testagent.environment import discover_gpus
+from testagent.hardware import resolve_roofline_hardware
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="分析 vLLM 单模型矩阵测试结果")
@@ -32,15 +39,75 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--trend-context", type=int, default=512)
     parser.add_argument("--trend-decode", type=int, default=512)
     parser.add_argument(
-        "--peak-tflops", type=float, default=312.0,
-        help="Roofline 使用的 BF16 Tensor Core 峰值，默认 312 TFLOP/s",
+        "--peak-tflops", type=float,
+        help="覆盖自动识别值：Roofline 使用的 dense BF16/FP16 Tensor Core 峰值",
     )
     parser.add_argument(
-        "--memory-bandwidth-tb-s", type=float, default=2.0,
-        help="Roofline 使用的 HBM 带宽，默认 2.0 TB/s",
+        "--memory-bandwidth-tb-s", type=float,
+        help="覆盖自动识别值：Roofline 使用的 HBM 带宽",
     )
     parser.add_argument("--dtype-bytes", type=int, default=2)
+    parser.add_argument("--roofline-hardware-name", default="未记录（直接调用分析脚本）")
+    parser.add_argument(
+        "--roofline-precision", default="BF16/FP16 dense Tensor Core"
+    )
+    parser.add_argument("--roofline-parameter-source", default="direct_script_arguments")
+    parser.add_argument("--roofline-spec-reference", default="")
     return parser.parse_args()
+
+
+def manifest_gpu_ids(summary_path: Path) -> list[int]:
+    manifest_path = summary_path.parent / "manifest.json"
+    if not manifest_path.is_file():
+        return []
+    try:
+        settings = json.loads(manifest_path.read_text(encoding="utf-8")).get(
+            "settings", {}
+        )
+    except (OSError, json.JSONDecodeError):
+        return []
+    assignments = settings.get("gpu_batch_assignments", [])
+    return sorted({
+        int(assignment["gpu"])
+        for assignment in assignments
+        if isinstance(assignment, dict) and "gpu" in assignment
+    })
+
+
+def resolve_hardware_arguments(args: argparse.Namespace, summary_path: Path) -> None:
+    """Fill missing Roofline arguments without a model-specific silent fallback."""
+
+    if args.peak_tflops is not None and args.memory_bandwidth_tb_s is not None:
+        return
+    gpus, warnings = discover_gpus()
+    if not gpus:
+        detail = "；".join(warnings) or "nvidia-smi 没有返回 GPU"
+        raise SystemExit(
+            f"无法自动确定 Roofline 参数：{detail}。请显式传入 "
+            "--peak-tflops 和 --memory-bandwidth-tb-s"
+        )
+    selected = manifest_gpu_ids(summary_path) or [gpu.gpu for gpu in gpus]
+    try:
+        hardware = resolve_roofline_hardware(
+            gpus,
+            selected,
+            peak_tflops=args.peak_tflops,
+            memory_bandwidth_tb_s=args.memory_bandwidth_tb_s,
+            dtype="bfloat16" if args.dtype_bytes == 2 else f"{args.dtype_bytes}-byte dtype",
+            spec_reference=args.roofline_spec_reference or None,
+        )
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
+    args.peak_tflops = hardware.peak_tflops
+    args.memory_bandwidth_tb_s = hardware.memory_bandwidth_tb_s
+    if args.roofline_hardware_name == "未记录（直接调用分析脚本）":
+        args.roofline_hardware_name = hardware.hardware_name
+    if args.roofline_parameter_source == "direct_script_arguments":
+        args.roofline_parameter_source = hardware.parameter_source
+    if not args.roofline_spec_reference:
+        args.roofline_spec_reference = hardware.spec_reference
+    if args.roofline_precision == "BF16/FP16 dense Tensor Core":
+        args.roofline_precision = hardware.precision
 
 
 def model_result_directory_name(model: Path, suffix: str = "_test") -> str:
@@ -116,10 +183,10 @@ def resolve_analysis_paths(args: argparse.Namespace) -> tuple[Path, Path, Path] 
 
     result_dir = model_result_directory(args.results_root.resolve(), model_dir)
     summary = args.summary.resolve() if args.summary else result_dir / "summary.csv"
-    if not result_dir.is_dir() or not summary.is_file():
+    if not summary.is_file() or (args.summary is None and not result_dir.is_dir()):
         print(
             f"模型 {model_dir.name} 还未完成测试，未找到结果目录或 summary.csv：\n"
-            f"  {result_dir}\n请先运行 run_all_models_benchmark.sh 测试该模型。"
+            f"  {summary}\n请先运行 benchmark 测试该模型。"
         )
         return None
     output_dir = args.output_dir.resolve() if args.output_dir else result_dir / "analysis"
@@ -385,6 +452,9 @@ def build_phase_rows(
 def write_analysis_table(rows: list[dict[str, Any]], output: Path) -> None:
     fields = [
         "model_name", "batch_size", "input_len", "output_len",
+        "roofline_hardware_name", "roofline_precision",
+        "roofline_peak_tflops", "roofline_memory_bandwidth_tb_s",
+        "roofline_parameter_source", "roofline_spec_reference",
         "latency_mean_seconds", "latency_median_seconds", "latency_p95_seconds",
         "request_throughput_per_second", "output_token_throughput_per_second",
         "total_token_throughput_per_second", "estimated_flops",
@@ -400,6 +470,9 @@ def write_analysis_table(rows: list[dict[str, Any]], output: Path) -> None:
 def write_phase_table(rows: list[dict[str, Any]], output: Path) -> None:
     fields = [
         "model_name", "phase", "batch_size", "input_len", "output_len",
+        "roofline_hardware_name", "roofline_precision",
+        "roofline_peak_tflops", "roofline_memory_bandwidth_tb_s",
+        "roofline_parameter_source", "roofline_spec_reference",
         "phase_latency_seconds", "latency_source", "phase_estimated_flops",
         "phase_estimated_hbm_bytes", "phase_operational_intensity_flop_per_byte",
         "phase_achieved_tflops", "phase_roofline_bound",
@@ -558,7 +631,9 @@ def write_roofline_svg(
 def write_report(rows: list[dict[str, Any]], theory: dict[str, Any], output: Path,
                  peak_tflops: float, bandwidth_tb_s: float, trend_context: int,
                  trend_decode: int, gpu_allocation_note: str,
-                 trend_selection_note: str = "") -> None:
+                 trend_selection_note: str = "", *,
+                 hardware_name: str, precision: str, parameter_source: str,
+                 spec_reference: str) -> None:
     counts = defaultdict(int)
     for row in rows:
         counts[row["roofline_bound"]] += 1
@@ -688,7 +763,11 @@ def write_report(rows: list[dict[str, Any]], theory: dict[str, Any], output: Pat
 - safetensors 存储参数量：{theory['stored_parameters']:,}。
 - 层数/hidden/KV heads：{theory['layers']} / {theory['hidden']} / {theory['kv_heads']}。
 - MoE experts/每 token 激活 experts：{theory['num_experts']} / {theory['experts_per_token']}（0 表示 Dense）。
+- Roofline 硬件：{hardware_name}。
+- 计算精度口径：{precision}（dense，不使用结构化稀疏峰值）。
 - BF16 计算峰值：{peak_tflops:g} TFLOP/s；HBM 带宽：{bandwidth_tb_s:g} TB/s。
+- 参数来源：{parameter_source}。
+- 规格参考：{spec_reference or '未记录'}。
 - Roofline ridge point：{peak_tflops / bandwidth_tb_s:.1f} FLOP/byte。
 - 按估算算术强度分类：访存侧 {counts['memory-bound side']} 点，计算侧 {counts['compute-bound side']} 点。
 
@@ -829,11 +908,22 @@ def main() -> int:
     rows = read_rows(summary_path)
     if not rows:
         raise SystemExit(f"没有可分析的 passed 场景：{summary_path}")
+    resolve_hardware_arguments(args, summary_path)
     theory = model_theory(model_dir)
     peak = args.peak_tflops
     bandwidth = args.memory_bandwidth_tb_s
+    roofline_metadata = {
+        "roofline_hardware_name": args.roofline_hardware_name,
+        "roofline_precision": args.roofline_precision,
+        "roofline_peak_tflops": peak,
+        "roofline_memory_bandwidth_tb_s": bandwidth,
+        "roofline_parameter_source": args.roofline_parameter_source,
+        "roofline_spec_reference": args.roofline_spec_reference,
+        "dtype_bytes": args.dtype_bytes,
+    }
     ridge = peak / bandwidth
     for row in rows:
+        row.update(roofline_metadata)
         row.update(estimate_work(row, theory, args.dtype_bytes))
         roof = min(peak, bandwidth * row["operational_intensity_flop_per_byte"])
         row["roofline_bound"] = (
@@ -842,8 +932,14 @@ def main() -> int:
         )
         row["roofline_efficiency_percent"] = 100.0 * row["achieved_tflops"] / roof
     phase_rows = build_phase_rows(rows, theory, args.dtype_bytes, peak, bandwidth)
+    for row in phase_rows:
+        row.update(roofline_metadata)
 
     output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "roofline_hardware.json").write_text(
+        json.dumps(roofline_metadata, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
     trend_context, trend_decode, trend_note = choose_trend_pair(
         rows, args.trend_context, args.trend_decode
     )
@@ -910,6 +1006,10 @@ def main() -> int:
     write_report(
         rows, theory, output_dir / "analysis_report.md", peak, bandwidth,
         trend_context, trend_decode, gpu_note, trend_note,
+        hardware_name=args.roofline_hardware_name,
+        precision=args.roofline_precision,
+        parameter_source=args.roofline_parameter_source,
+        spec_reference=args.roofline_spec_reference,
     )
     print(f"分析完成：{output_dir}")
     print(f"场景数：{len(rows)}")

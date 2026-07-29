@@ -192,6 +192,10 @@ class PerformanceSkillAdapter:
                     "--peak-tflops", str(plan.analysis.peak_tflops),
                     "--memory-bandwidth-tb-s", str(plan.analysis.memory_bandwidth_tb_s),
                     "--dtype-bytes", str(plan.analysis.dtype_bytes),
+                    "--roofline-hardware-name", plan.analysis.roofline_hardware_name,
+                    "--roofline-precision", plan.analysis.roofline_precision,
+                    "--roofline-parameter-source", plan.analysis.roofline_parameter_source,
+                    "--roofline-spec-reference", plan.analysis.roofline_spec_reference,
                 ])
             if stage == "analyze-host-gpu":
                 args.extend([

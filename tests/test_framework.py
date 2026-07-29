@@ -8,7 +8,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 from testagent.api import APISettings, api_error_hint, interactive_api_settings
-from testagent.chat import ConversationAgent, build_plan_from_decision
+from testagent.chat import (
+    AgentReplyStream,
+    ConversationAgent,
+    build_plan_from_decision,
+    nsys_request_needs_scope,
+)
 from testagent.environment import EnvironmentSnapshot, GPUInfo, LocalModel
 from testagent.executor import AgentExecutor
 from testagent.models import (
@@ -21,10 +26,11 @@ from testagent.models import (
     SuggestedNextAction,
 )
 from testagent.planner import RuleBasedPlanner
-from testagent.reasoning import OpenAIReasoner
+from testagent.reasoning import JsonStringFieldStreamer, OpenAIReasoner
 from testagent.registry import PerformanceSkillAdapter, SkillRegistry
 from testagent.terminal_input import create_terminal_input
 from testagent.tool_executor import ToolExecutionError, ToolExecutor, ToolResult, ToolSpec
+from testagent.tools import KernelNcuRequest
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,10 +64,323 @@ def small_plan(root: Path) -> ExperimentPlan:
             max_num_batched_tokens=64,
             gpu_memory_utilization=0.3,
         ),
+        analysis=AnalysisConfig(
+            peak_tflops=312.0,
+            memory_bandwidth_tb_s=2.03904,
+            roofline_hardware_name="测试 GPU",
+            roofline_parameter_source="unit_test",
+        ),
     )
 
 
 class FrameworkTests(unittest.TestCase):
+    def test_ambiguous_nsys_request_lists_scopes_without_calling_llm(
+        self,
+    ) -> None:
+        self.assertTrue(
+            nsys_request_needs_scope("使用 NSYS 测试 Llama-3.2-1B")
+        )
+        self.assertFalse(
+            nsys_request_needs_scope(
+                "使用 NSYS 统计 Llama 的全部 CUDA Kernel 和耗时占比"
+            )
+        )
+        output = StringIO()
+        skill = SkillRegistry(SKILLS_ROOT).require(
+            "llm-inference-performance"
+        )
+
+        class Reasoner:
+            def decide(self, *_args, **_kwargs):
+                raise AssertionError("模糊 NSYS 请求不应进入 LLM 自动规划")
+
+        agent = ConversationAgent(
+            settings=APISettings(api_key="not-sent", model="fake-model"),
+            skill=skill,
+            adapter=PerformanceSkillAdapter(skill),
+            model_root=ROOT,
+            runs_root=ROOT / "runs",
+            results_root=ROOT / "results",
+            input_fn=lambda _prompt: (_ for _ in ()).throw(EOFError()),
+            output=output,
+            reasoner=Reasoner(),
+        )
+        self.assertEqual(agent.run("使用 NSYS 测试 Llama-3.2-1B"), 0)
+        rendered = output.getvalue()
+        self.assertIn("Host/GPU Timeline", rendered)
+        self.assertIn("`module-nsys`", rendered)
+        self.assertIn("`ProfileDetailedKernels`", rendered)
+        self.assertIn("在你选择前不会启动实验", rendered)
+
+    def test_json_message_field_is_emitted_incrementally(self) -> None:
+        deltas: list[str] = []
+        extractor = JsonStringFieldStreamer("message", deltas.append)
+        for chunk in (
+            '{"action":"ask_user","thought":"x","mes',
+            'sage":"请选择\\n',
+            'NSYS 类型：1、2、3","arguments":{}}',
+        ):
+            extractor.feed(chunk)
+        self.assertEqual("".join(deltas), "请选择\nNSYS 类型：1、2、3")
+        self.assertGreaterEqual(len(deltas), 2)
+
+    def test_responses_api_streams_visible_message_without_raw_json(
+        self,
+    ) -> None:
+        class Event:
+            type = "response.output_text.delta"
+
+            def __init__(self, delta: str):
+                self.delta = delta
+
+        class Response:
+            output_parsed = ChatDecision(
+                action="ask_user",
+                message="请选择 NSYS 类型。",
+            )
+
+        class Stream:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def __iter__(self):
+                return iter([
+                    Event('{"action":"ask_user","message":"请选择'),
+                    Event(' NSYS 类型。","arguments":{}}'),
+                ])
+
+            def get_final_response(self):
+                return Response()
+
+        class Responses:
+            def stream(self, **_kwargs):
+                return Stream()
+
+        class Client:
+            responses = Responses()
+
+        skill = SkillRegistry(SKILLS_ROOT).require(
+            "llm-inference-performance"
+        )
+        reasoner = OpenAIReasoner(
+            APISettings(api_key="not-sent", model="fake-model"),
+            skill.root,
+            client=Client(),
+        )
+        output = StringIO()
+        reply = AgentReplyStream(output)
+        decision = reasoner.decide(
+            [{"role": "user", "content": "使用 NSYS"}],
+            EnvironmentSnapshot(model_root=ROOT, models=[], gpus=[]),
+            on_message_delta=reply.write,
+        )
+        reply.finish()
+        self.assertEqual(decision.action, "ask_user")
+        self.assertEqual(output.getvalue(), "Agent> 请选择 NSYS 类型。\n")
+        self.assertNotIn('"action"', output.getvalue())
+
+    def test_chat_completions_fallback_streams_visible_message(
+        self,
+    ) -> None:
+        class Delta:
+            def __init__(self, content: str):
+                self.content = content
+
+        class Choice:
+            def __init__(self, content: str):
+                self.delta = Delta(content)
+
+        class Chunk:
+            def __init__(self, content: str):
+                self.choices = [Choice(content)]
+
+        class Completions:
+            def create(self, **kwargs):
+                self.stream_enabled = kwargs.get("stream") is True
+                return iter([
+                    Chunk('{"action":"answer","message":"正在'),
+                    Chunk('逐段输出。","arguments":{}}'),
+                ])
+
+        class Chat:
+            completions = Completions()
+
+        class Client:
+            chat = Chat()
+
+        skill = SkillRegistry(SKILLS_ROOT).require(
+            "llm-inference-performance"
+        )
+        reasoner = OpenAIReasoner(
+            APISettings(
+                api_key="not-sent",
+                model="fake-model",
+                base_url="https://compatible.example/v1",
+            ),
+            skill.root,
+            client=Client(),
+        )
+        deltas: list[str] = []
+        decision = reasoner.decide(
+            [{"role": "user", "content": "解释结果"}],
+            EnvironmentSnapshot(model_root=ROOT, models=[], gpus=[]),
+            on_message_delta=deltas.append,
+        )
+        self.assertEqual(decision.message, "正在逐段输出。")
+        self.assertEqual("".join(deltas), "正在逐段输出。")
+        self.assertTrue(Client.chat.completions.stream_enabled)
+
+    def test_conversation_agent_does_not_duplicate_streamed_reply(
+        self,
+    ) -> None:
+        class Reasoner:
+            def decide(
+                self,
+                _conversation,
+                _snapshot,
+                tools=None,
+                on_message_delta=None,
+            ):
+                self.tools = tools
+                assert on_message_delta is not None
+                on_message_delta("第一段")
+                on_message_delta("，第二段。")
+                return ChatDecision(
+                    action="answer",
+                    message="第一段，第二段。",
+                )
+
+        output = StringIO()
+        snapshot = EnvironmentSnapshot(
+            model_root=ROOT, models=[], gpus=[]
+        )
+        skill = SkillRegistry(SKILLS_ROOT).require(
+            "llm-inference-performance"
+        )
+        agent = ConversationAgent(
+            settings=APISettings(api_key="not-sent", model="fake-model"),
+            skill=skill,
+            adapter=PerformanceSkillAdapter(skill),
+            model_root=ROOT,
+            runs_root=ROOT / "runs",
+            results_root=ROOT / "results",
+            input_fn=lambda _prompt: (_ for _ in ()).throw(EOFError()),
+            output=output,
+            reasoner=Reasoner(),
+        )
+        with patch(
+            "testagent.chat.discover_environment", return_value=snapshot
+        ):
+            self.assertEqual(agent.run("解释一个明确问题"), 0)
+        rendered = output.getvalue()
+        self.assertEqual(rendered.count("第一段，第二段。"), 1)
+        self.assertIn("Agent> 第一段，第二段。", rendered)
+
+    def test_user_prompt_never_follows_thinking_without_agent_reply(self) -> None:
+        output = StringIO()
+        skill = SkillRegistry(SKILLS_ROOT).require("llm-inference-performance")
+        agent = ConversationAgent(
+            settings=APISettings(api_key="not-sent", model="fake-model"),
+            skill=skill,
+            adapter=PerformanceSkillAdapter(skill),
+            model_root=ROOT,
+            runs_root=ROOT / "runs",
+            results_root=ROOT / "results",
+            input_fn=lambda _prompt: "继续",
+            output=output,
+            reasoner=object(),
+        )
+        agent._print_thinking("Observation: 工具执行结束，但尚未生成可见回复。")
+        self.assertEqual(agent._read_user("用户> "), "继续")
+        rendered = output.getvalue()
+        self.assertIn("Agent>", rendered)
+        self.assertLess(rendered.index("Thinking"), rendered.index("Agent>"))
+
+    def test_selected_kernel_ncu_prints_completion_before_next_user_prompt(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            snapshot = EnvironmentSnapshot(
+                model_root=root / "models",
+                models=[],
+                gpus=[],
+            )
+            request = KernelNcuRequest(
+                python=Path(sys.executable),
+                script=root / "profile_ncu_kernel.py",
+                model_root=root / "models",
+                model_dir=root / "models" / "Llama-3.2-3B",
+                result_dir=root / "results" / "detailed_kernel_test",
+                candidate_id="K-test",
+                kernel_name="test_kernel",
+                kernel_name_base="demangled",
+                scenarios=({
+                    "phase": "decode",
+                    "batch_size": 1,
+                    "context_len": 128,
+                    "decode_len": 128,
+                    "prior_decode_tokens": 127,
+                },),
+                gpus=(0,),
+            )
+
+            class Reasoner:
+                def decide(self, _conversation, _snapshot, tools=None):
+                    return ChatDecision(
+                        action="tool_call",
+                        message="准备执行所选 kernel 的 NCU 测试。",
+                        tool_name="ProfileSelectedKernel",
+                        arguments={},
+                    )
+
+            class Executor:
+                @staticmethod
+                def catalog():
+                    return []
+
+                @staticmethod
+                def execute(_name, _arguments):
+                    return ToolResult(observation="validated request", data=request)
+
+            def input_fn(prompt: str) -> str:
+                if "确认对所选 kernel" in prompt:
+                    return "y"
+                raise EOFError
+
+            output = StringIO()
+            skill = SkillRegistry(SKILLS_ROOT).require(
+                "llm-inference-performance"
+            )
+            agent = ConversationAgent(
+                settings=APISettings(api_key="not-sent", model="fake-model"),
+                skill=skill,
+                adapter=PerformanceSkillAdapter(skill),
+                model_root=root / "models",
+                runs_root=root / "runs",
+                results_root=root / "results",
+                input_fn=input_fn,
+                output=output,
+                reasoner=Reasoner(),
+            )
+            with (
+                patch("testagent.chat.discover_environment", return_value=snapshot),
+                patch.object(agent, "_build_tool_executor", return_value=Executor()),
+                patch("testagent.chat.run_kernel_ncu_request", return_value=0),
+                patch.object(
+                    agent,
+                    "_run_selected_kernel_ncu_analysis",
+                    return_value=(True, "analysis complete"),
+                ),
+            ):
+                self.assertEqual(agent.run("执行 NCU"), 0)
+            rendered = output.getvalue()
+            self.assertIn("Agent> NCU 测试已完成", rendered)
+            self.assertGreaterEqual(rendered.count("Agent>"), 2)
+
     def test_conversation_agent_accepts_plain_language_and_proposes_plan(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -598,6 +917,15 @@ class FrameworkTests(unittest.TestCase):
             self.assertEqual(
                 plan.stages, ["benchmark", "module-nsys", "strict-ncu"]
             )
+            self.assertEqual(
+                plan.analysis.roofline_hardware_name,
+                "NVIDIA A800-SXM4-80GB",
+            )
+            self.assertEqual(
+                plan.analysis.roofline_parameter_source,
+                "nvidia_smi_and_gpu_hardware_database",
+            )
+            self.assertTrue(plan.analysis.roofline_auto_detected)
 
             invalid = decision.model_copy(update={"gpus": [0, 7]})
             with self.assertRaisesRegex(ValueError, "不存在的 GPU"):
@@ -788,6 +1116,12 @@ class FrameworkTests(unittest.TestCase):
                     output_lens=[128],
                 ),
                 controls=ControlConfig(gpus=[0]),
+                analysis=AnalysisConfig(
+                    peak_tflops=312.0,
+                    memory_bandwidth_tb_s=2.03904,
+                    roofline_hardware_name="测试 GPU",
+                    roofline_parameter_source="unit_test",
+                ),
             )
             skill = SkillRegistry(SKILLS_ROOT).require(
                 "llm-inference-performance"
@@ -819,6 +1153,47 @@ class FrameworkTests(unittest.TestCase):
             plan["matrix"]["prior_decode_tokens"] = 511
             validated = ExperimentPlan.model_validate(plan)
             self.assertEqual(validated.stages, ["benchmark"])
+
+    def test_explicit_module_nsys_plan_does_not_force_benchmark(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            snapshot = EnvironmentSnapshot(
+                model_root=root / "models",
+                models=[LocalModel(
+                    model_id="Llama-3.2-1B",
+                    path=root / "models" / "Llama-3.2-1B",
+                    architectures=["LlamaForCausalLM"],
+                    max_position_embeddings=8192,
+                )],
+                gpus=[GPUInfo(
+                    gpu=0,
+                    name="A800",
+                    memory_used_mib=0,
+                    memory_total_mib=81920,
+                    utilization_pct=0,
+                    idle=True,
+                )],
+            )
+            decision = ChatDecision(
+                action="propose_plan",
+                message="只执行模块级 NSYS。",
+                objective="分析 Attention 和 MLP 的 GPU 时间占比",
+                model_id="Llama-3.2-1B",
+                stages=["module-nsys"],
+                batch_sizes=[1],
+                input_lens=[128],
+                output_lens=[2],
+                gpus=[0],
+                rationale="用户已经明确选择模块级 NSYS。",
+            )
+            plan = build_plan_from_decision(
+                decision,
+                snapshot,
+                planner_model="fake-model",
+                results_root=root / "results",
+            )
+            self.assertEqual(plan.stages, ["module-nsys"])
+            self.assertNotIn("benchmark", plan.stages)
 
 
 if __name__ == "__main__":

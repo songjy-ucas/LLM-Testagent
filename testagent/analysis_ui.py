@@ -131,8 +131,16 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="启动交互式测试结果绘图界面")
     parser.add_argument("--results-root", type=Path, default=DEFAULT_RESULTS_ROOT)
     parser.add_argument("--model-root", type=Path, default=DEFAULT_MODEL_ROOT)
-    parser.add_argument("--peak-tflops", type=float, default=312.0)
-    parser.add_argument("--memory-bandwidth-tb-s", type=float, default=2.0)
+    parser.add_argument(
+        "--peak-tflops",
+        type=float,
+        help="仅用于没有硬件元数据的历史结果；需与带宽一起显式提供",
+    )
+    parser.add_argument(
+        "--memory-bandwidth-tb-s",
+        type=float,
+        help="仅用于没有硬件元数据的历史结果；需与峰值一起显式提供",
+    )
     parser.add_argument("--dtype-bytes", type=int, default=2)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=7860)
@@ -302,8 +310,10 @@ def whole_model_views(rows: list[dict[str, Any]], roofline: dict[str, Any]) -> l
 
 
 def phase_roofline_views(
-    rows: list[dict[str, Any]], peak_tflops: float, memory_bandwidth_tb_s: float
+    rows: list[dict[str, Any]], roofline: dict[str, Any]
 ) -> list[dict[str, Any]]:
+    if not roofline.get("available"):
+        return []
     mapped_rows = []
     for row in rows:
         mapped = dict(row)
@@ -321,12 +331,7 @@ def phase_roofline_views(
         "chart": "roofline",
         "rows": mapped_rows,
         "dimensions": ["phase", "batch_size", "input_len", "output_len"],
-        "roofline": {
-            "available": True,
-            "peak_tflops": peak_tflops,
-            "memory_bandwidth_tb_s": memory_bandwidth_tb_s,
-            "ridge_flop_per_byte": peak_tflops / memory_bandwidth_tb_s,
-        },
+        "roofline": roofline,
     }]
 
 
@@ -639,8 +644,8 @@ class DataCatalog:
         self,
         results_root: Path,
         model_root: Path = DEFAULT_MODEL_ROOT,
-        peak_tflops: float = 312.0,
-        memory_bandwidth_tb_s: float = 2.0,
+        peak_tflops: float | None = None,
+        memory_bandwidth_tb_s: float | None = None,
         dtype_bytes: int = 2,
     ):
         self.results_root = results_root.resolve()
@@ -651,6 +656,77 @@ class DataCatalog:
         self.entries: dict[str, DatasetEntry] = {}
         self.cache: dict[str, tuple[int, dict[str, Any]]] = {}
         self.refresh()
+
+    def roofline_metadata(
+        self, path: Path, rows: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        candidates = [
+            path.parent / "roofline_hardware.json",
+            path.parent / "analysis" / "roofline_hardware.json",
+        ]
+        metadata: dict[str, Any] = {}
+        for candidate in candidates:
+            if not candidate.is_file():
+                continue
+            try:
+                metadata = json.loads(candidate.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            break
+        if not metadata and rows:
+            first = rows[0]
+            metadata = {
+                key: first.get(key)
+                for key in (
+                    "roofline_hardware_name",
+                    "roofline_precision",
+                    "roofline_peak_tflops",
+                    "roofline_memory_bandwidth_tb_s",
+                    "roofline_parameter_source",
+                    "roofline_spec_reference",
+                    "dtype_bytes",
+                )
+                if first.get(key) not in (None, "")
+            }
+
+        peak = parse_number(str(metadata.get("roofline_peak_tflops", "")))
+        bandwidth = parse_number(
+            str(metadata.get("roofline_memory_bandwidth_tb_s", ""))
+        )
+        if peak is None or bandwidth is None:
+            if self.peak_tflops is not None and self.memory_bandwidth_tb_s is not None:
+                peak = self.peak_tflops
+                bandwidth = self.memory_bandwidth_tb_s
+                metadata.update({
+                    "roofline_hardware_name": "UI 手工覆盖（历史结果）",
+                    "roofline_precision": "由 UI 参数提供",
+                    "roofline_parameter_source": "analysis_ui_explicit_override",
+                    "roofline_spec_reference": "",
+                })
+            else:
+                return {
+                    "available": False,
+                    "reason": (
+                        "结果中没有 roofline_hardware.json；为避免把当前机器或 A800 "
+                        "参数误套到历史结果，未绘制 Roofline。可同时传入 "
+                        "--peak-tflops 和 --memory-bandwidth-tb-s 手工确认"
+                    ),
+                }
+        if peak <= 0 or bandwidth <= 0:
+            return {"available": False, "reason": "Roofline 峰值或带宽不是正数"}
+        return {
+            "available": True,
+            "peak_tflops": peak,
+            "memory_bandwidth_tb_s": bandwidth,
+            "ridge_flop_per_byte": peak / bandwidth,
+            "dtype_bytes": int(metadata.get("dtype_bytes") or self.dtype_bytes),
+            "hardware_name": metadata.get("roofline_hardware_name", "未记录"),
+            "precision": metadata.get("roofline_precision", "未记录"),
+            "parameter_source": metadata.get(
+                "roofline_parameter_source", "未记录"
+            ),
+            "spec_reference": metadata.get("roofline_spec_reference", ""),
+        }
 
     def refresh(self) -> None:
         entries: dict[str, DatasetEntry] = {}
@@ -756,7 +832,7 @@ class DataCatalog:
                 row[column] = parse_number(value) if column in numeric_columns else value
             rows.append(row)
 
-        roofline: dict[str, Any] = {"available": False}
+        roofline = self.roofline_metadata(entry.path, rows)
         if entry.kind == "整模型" and rows:
             model_name = str(rows[0].get("model_name") or rows[0].get("model") or "")
             config_path = find_model_config(self.model_root, model_name)
@@ -770,12 +846,19 @@ class DataCatalog:
                         "achieved_tflops",
                         "roofline_efficiency_percent",
                     ]
-                    ridge = self.peak_tflops / self.memory_bandwidth_tb_s
+                    if not roofline.get("available"):
+                        raise ValueError(roofline.get("reason", "缺少 Roofline 硬件参数"))
+                    peak_tflops = float(roofline["peak_tflops"])
+                    memory_bandwidth_tb_s = float(
+                        roofline["memory_bandwidth_tb_s"]
+                    )
+                    dtype_bytes = int(roofline["dtype_bytes"])
+                    ridge = peak_tflops / memory_bandwidth_tb_s
                     for row in rows:
-                        estimates = estimate_model_work(row, theory, self.dtype_bytes)
+                        estimates = estimate_model_work(row, theory, dtype_bytes)
                         roof = min(
-                            self.peak_tflops,
-                            self.memory_bandwidth_tb_s
+                            peak_tflops,
+                            memory_bandwidth_tb_s
                             * estimates["operational_intensity_flop_per_byte"],
                         )
                         row.update(estimates)
@@ -786,14 +869,8 @@ class DataCatalog:
                     numeric_columns.extend(
                         column for column in derived_columns if column not in numeric_columns
                     )
-                    roofline = {
-                        "available": True,
-                        "peak_tflops": self.peak_tflops,
-                        "memory_bandwidth_tb_s": self.memory_bandwidth_tb_s,
-                        "ridge_flop_per_byte": ridge,
-                        "dtype_bytes": self.dtype_bytes,
-                        "config_path": str(config_path),
-                    }
+                    roofline["ridge_flop_per_byte"] = ridge
+                    roofline["config_path"] = str(config_path)
                 except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
                     roofline = {"available": False, "reason": str(error)}
             else:
@@ -847,9 +924,7 @@ class DataCatalog:
         if entry.kind == "整模型":
             views = whole_model_views(rows, roofline)
         elif entry.kind == "阶段 Roofline":
-            views = phase_roofline_views(
-                rows, self.peak_tflops, self.memory_bandwidth_tb_s
-            )
+            views = phase_roofline_views(rows, roofline)
         elif entry.kind == "Host/GPU":
             views = host_gpu_views(rows, self.results_root)
         elif entry.kind == "Attention/MLP 模块":
@@ -1257,7 +1332,8 @@ function drawRoofline() {
   parts.push(`<text x="${(left+right)/2}" y="${bottom+50}" text-anchor="middle" font-size="13" font-family="sans-serif">模型级算术强度（估算 FLOP/byte，对数）</text><text x="25" y="${(top+bottom)/2}" text-anchor="middle" font-size="13" font-family="sans-serif" transform="rotate(-90 25 ${(top+bottom)/2})">估算实际性能（TFLOP/s，对数）</text>`);
   parts.push(`<text x="875" y="85" font-size="12" font-weight="700" font-family="sans-serif">测试点颜色</text>`);
   batches.forEach((batch,index)=>{const y=110+index*24;parts.push(`<circle cx="883" cy="${y-4}" r="5" fill="${batchColor.get(batch)}"/><text x="897" y="${y}" font-size="11" font-family="sans-serif">BS ${batch}</text>`);});
-  parts.push(`<text x="${left}" y="${height-18}" font-size="10" font-family="sans-serif">Roof = min(${pretty(peak)} TFLOP/s, ${pretty(bandwidth)} TB/s × AI)。较大且带 BS 标签的点符合当前固定条件。</text></svg>`);
+  parts.push(`<text x="${left}" y="${height-31}" font-size="10" font-family="sans-serif">Roof = min(${pretty(peak)} TFLOP/s, ${pretty(bandwidth)} TB/s × AI)。较大且带 BS 标签的点符合当前固定条件。</text>`);
+  parts.push(`<text x="${left}" y="${height-16}" font-size="10" fill="#607086" font-family="sans-serif">硬件：${esc(view.roofline.hardware_name||"未记录")}；口径：${esc(view.roofline.precision||"未记录")}；来源：${esc(view.roofline.parameter_source||"未记录")}</text></svg>`);
   state.svgText=parts.join("");
   state.downloadName="interactive_roofline.svg";
   $("plot").innerHTML=state.svgText;
